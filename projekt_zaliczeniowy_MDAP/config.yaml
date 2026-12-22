@@ -1,0 +1,12 @@
+# Konfiguracja potoku Snakemake - analiza wariantow SARS-CoV-2
+
+# Przebiegi (SRR) z BioSample SAMN33344176
+SAMPLES: ["SRR23609077", "SRR23609078", "SRR23609079", "SRR23609080", "SRR23609081", "SRR23609082", "SRR23609083", "SRR23609084", "SRR23609085", "SRR23609086"]
+
+# Odczyty w parze (pliki _1 i _2)
+READS: [1, 2]
+
+# Ustawienia raportu MultiQC
+multiqc:
+  title: "SARS-CoV-2_SAMN33344176"
+  comment: "Analiza wariantow SARS-CoV-2, BioSample SAMN33344176"

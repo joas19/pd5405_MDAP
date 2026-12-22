@@ -1,0 +1,253 @@
+# Projekt zaliczeniowy MDAP - Analiza wariantow genetycznych SARS-CoV-2
+# BioSample: SAMN33344176 (BioProject PRJNA936272)
+# Genom referencyjny: SARS-CoV-2 Wuhan-Hu-1, ASM985889v3 (MN908947.3 = NC_045512.2)
+#
+# Uruchomienie:
+#   snakemake --use-apptainer --cores 4
+
+configfile: "config.yaml"
+
+SAMPLES = config["SAMPLES"]
+READS = config["READS"]
+
+
+# Okreslenie oczekiwanych wynikow calego potoku:
+rule all:
+    input:
+        expand("output_snakemake/fastqc_raw/{sample}_{read}_fastqc.html", sample=SAMPLES, read=READS),
+        expand("output_snakemake/fastqc_trimmed/{sample}_{read}_trimmed_fastqc.html", sample=SAMPLES, read=READS),
+        expand("output_snakemake/bam/{sample}.sorted.bam.bai", sample=SAMPLES),
+        expand("output_snakemake/stats/{sample}_flagstat.txt", sample=SAMPLES),
+        expand("output_snakemake/stats/{sample}_coverage.txt", sample=SAMPLES),
+        expand("output_snakemake/stats/{sample}_depth.txt", sample=SAMPLES),
+        expand("output_snakemake/variants/{sample}.vcf.gz", sample=SAMPLES),
+        expand("output_snakemake/variants/{sample}_bcftools_stats.txt", sample=SAMPLES),
+        "output_snakemake/multiqc/multiqc_report.html"
+
+
+# Kontrola jakosci surowych odczytow:
+rule fastqc_raw:
+    input:
+        fastq_file="input/{sample}_{read}.fastq.gz"
+    output:
+        zip_file="output_snakemake/fastqc_raw/{sample}_{read}_fastqc.zip",
+        html_file="output_snakemake/fastqc_raw/{sample}_{read}_fastqc.html"
+    log:
+        "output_snakemake/logs/fastqc_raw/{sample}_{read}.log"
+    container:
+        "docker://biocontainers/fastqc:v0.11.9_cv8"
+    threads: 4
+    shell:
+        "fastqc --threads {threads} --outdir output_snakemake/fastqc_raw {input.fastq_file} 2> {log}"
+
+
+# Przycinanie i filtrowanie odczytow, usuwanie sekwencji adaptorow:
+rule fastp_trim:
+    input:
+        r1="input/{sample}_1.fastq.gz",
+        r2="input/{sample}_2.fastq.gz"
+    output:
+        r1="output_snakemake/trimmed/{sample}_1_trimmed.fastq.gz",
+        r2="output_snakemake/trimmed/{sample}_2_trimmed.fastq.gz",
+        html="output_snakemake/trimmed/{sample}_fastp.html",
+        json="output_snakemake/trimmed/{sample}_fastp.json"
+    log:
+        "output_snakemake/logs/fastp/{sample}.log"
+    container:
+        "docker://biocontainers/fastp:v0.20.1_cv1"
+    threads: 4
+    shell:
+        """
+        fastp -i {input.r1} -I {input.r2} \
+              -o {output.r1} -O {output.r2} \
+              --detect_adapter_for_pe \
+              -h {output.html} -j {output.json} \
+              -w {threads} 2> {log}
+        """
+
+
+# Ponowna kontrola jakosci po przycinaniu:
+rule fastqc_trimmed:
+    input:
+        fastq_file="output_snakemake/trimmed/{sample}_{read}_trimmed.fastq.gz"
+    output:
+        zip_file="output_snakemake/fastqc_trimmed/{sample}_{read}_trimmed_fastqc.zip",
+        html_file="output_snakemake/fastqc_trimmed/{sample}_{read}_trimmed_fastqc.html"
+    log:
+        "output_snakemake/logs/fastqc_trimmed/{sample}_{read}.log"
+    container:
+        "docker://biocontainers/fastqc:v0.11.9_cv8"
+    threads: 4
+    shell:
+        "fastqc --threads {threads} --outdir output_snakemake/fastqc_trimmed {input.fastq_file} 2> {log}"
+
+
+# Przygotowanie genomu referencyjnego - indeks BWA:
+rule bwa_index:
+    input:
+        genome="references/Sars_cov_2.ASM985889v3.dna.toplevel.fa"
+    output:
+        "references/Sars_cov_2.ASM985889v3.dna.toplevel.fa.amb",
+        "references/Sars_cov_2.ASM985889v3.dna.toplevel.fa.ann",
+        "references/Sars_cov_2.ASM985889v3.dna.toplevel.fa.bwt",
+        "references/Sars_cov_2.ASM985889v3.dna.toplevel.fa.pac",
+        "references/Sars_cov_2.ASM985889v3.dna.toplevel.fa.sa"
+    log:
+        "output_snakemake/logs/bwa_index.log"
+    container:
+        "docker://biocontainers/bwa:v0.7.17_cv1"
+    shell:
+        "bwa index {input.genome} 2> {log}"
+
+
+# Przygotowanie genomu referencyjnego - indeks FASTA (potrzebny do wykrywania wariantow):
+rule samtools_faidx:
+    input:
+        genome="references/Sars_cov_2.ASM985889v3.dna.toplevel.fa"
+    output:
+        "references/Sars_cov_2.ASM985889v3.dna.toplevel.fa.fai"
+    log:
+        "output_snakemake/logs/samtools_faidx.log"
+    container:
+        "docker://quay.io/biocontainers/samtools:1.21--h50ea8bc_0"
+    shell:
+        "samtools faidx {input.genome} 2> {log}"
+
+
+# Mapowanie przycietych odczytow do genomu referencyjnego:
+rule bwa_mem:
+    input:
+        r1="output_snakemake/trimmed/{sample}_1_trimmed.fastq.gz",
+        r2="output_snakemake/trimmed/{sample}_2_trimmed.fastq.gz",
+        genome="references/Sars_cov_2.ASM985889v3.dna.toplevel.fa",
+        index="references/Sars_cov_2.ASM985889v3.dna.toplevel.fa.bwt"
+    output:
+        sam="output_snakemake/bwa/{sample}.sam"
+    log:
+        "output_snakemake/logs/bwa_mem/{sample}.log"
+    container:
+        "docker://biocontainers/bwa:v0.7.17_cv1"
+    threads: 4
+    shell:
+        """
+        bwa mem -t {threads} \
+                -R '@RG\\tID:{wildcards.sample}\\tSM:{wildcards.sample}' \
+                {input.genome} {input.r1} {input.r2} > {output.sam} 2> {log}
+        """
+
+
+# Sortowanie odczytow wedlug pozycji w genomie i zapis w formacie BAM:
+rule samtools_sort:
+    input:
+        sam="output_snakemake/bwa/{sample}.sam"
+    output:
+        bam="output_snakemake/bam/{sample}.sorted.bam"
+    log:
+        "output_snakemake/logs/samtools_sort/{sample}.log"
+    container:
+        "docker://quay.io/biocontainers/samtools:1.21--h50ea8bc_0"
+    threads: 4
+    shell:
+        "samtools sort -@ {threads} -o {output.bam} {input.sam} 2> {log}"
+
+
+# Indeksowanie posortowanego pliku BAM:
+rule samtools_index:
+    input:
+        bam="output_snakemake/bam/{sample}.sorted.bam"
+    output:
+        bai="output_snakemake/bam/{sample}.sorted.bam.bai"
+    log:
+        "output_snakemake/logs/samtools_index/{sample}.log"
+    container:
+        "docker://quay.io/biocontainers/samtools:1.21--h50ea8bc_0"
+    shell:
+        "samtools index {input.bam} 2> {log}"
+
+
+# Statystyki mapowania (ile odczytow zmapowano do genomu):
+rule samtools_flagstat:
+    input:
+        bam="output_snakemake/bam/{sample}.sorted.bam"
+    output:
+        flagstat="output_snakemake/stats/{sample}_flagstat.txt"
+    log:
+        "output_snakemake/logs/samtools_flagstat/{sample}.log"
+    container:
+        "docker://quay.io/biocontainers/samtools:1.21--h50ea8bc_0"
+    shell:
+        "samtools flagstat {input.bam} > {output.flagstat} 2> {log}"
+
+
+# Ocena pokrycia genomu (podsumowanie i glebokosc dla kazdej pozycji):
+rule samtools_coverage:
+    input:
+        bam="output_snakemake/bam/{sample}.sorted.bam",
+        bai="output_snakemake/bam/{sample}.sorted.bam.bai"
+    output:
+        coverage="output_snakemake/stats/{sample}_coverage.txt",
+        depth="output_snakemake/stats/{sample}_depth.txt"
+    log:
+        "output_snakemake/logs/samtools_coverage/{sample}.log"
+    container:
+        "docker://quay.io/biocontainers/samtools:1.21--h50ea8bc_0"
+    shell:
+        """
+        samtools coverage {input.bam} > {output.coverage} 2> {log}
+        samtools depth -a {input.bam} > {output.depth} 2>> {log}
+        """
+
+
+# Detekcja wariantow (SNP i indele) wzgledem genomu referencyjnego:
+rule bcftools_call:
+    input:
+        bam="output_snakemake/bam/{sample}.sorted.bam",
+        bai="output_snakemake/bam/{sample}.sorted.bam.bai",
+        genome="references/Sars_cov_2.ASM985889v3.dna.toplevel.fa",
+        fai="references/Sars_cov_2.ASM985889v3.dna.toplevel.fa.fai"
+    output:
+        vcf="output_snakemake/variants/{sample}.vcf.gz"
+    log:
+        "output_snakemake/logs/bcftools_call/{sample}.log"
+    container:
+        "docker://quay.io/biocontainers/bcftools:1.20--h8b25389_0"
+    shell:
+        """
+        bcftools mpileup -f {input.genome} --max-depth 10000 -a AD,DP -Ou {input.bam} 2> {log} | \
+        bcftools call -mv --ploidy 1 -Oz -o {output.vcf} 2>> {log}
+        """
+
+
+# Statystyki wykrytych wariantow:
+rule bcftools_stats:
+    input:
+        vcf="output_snakemake/variants/{sample}.vcf.gz"
+    output:
+        stats="output_snakemake/variants/{sample}_bcftools_stats.txt"
+    log:
+        "output_snakemake/logs/bcftools_stats/{sample}.log"
+    container:
+        "docker://quay.io/biocontainers/bcftools:1.20--h8b25389_0"
+    shell:
+        "bcftools stats {input.vcf} > {output.stats} 2> {log}"
+
+
+# Zbiorczy raport ze wszystkich etapow:
+rule multiqc:
+    input:
+        expand("output_snakemake/fastqc_raw/{sample}_{read}_fastqc.zip", sample=SAMPLES, read=READS),
+        expand("output_snakemake/fastqc_trimmed/{sample}_{read}_trimmed_fastqc.zip", sample=SAMPLES, read=READS),
+        expand("output_snakemake/trimmed/{sample}_fastp.json", sample=SAMPLES),
+        expand("output_snakemake/stats/{sample}_flagstat.txt", sample=SAMPLES),
+        expand("output_snakemake/variants/{sample}_bcftools_stats.txt", sample=SAMPLES)
+    output:
+        "output_snakemake/multiqc/multiqc_report.html"
+    params:
+        title=config["multiqc"]["title"],
+        comment=config["multiqc"]["comment"]
+    log:
+        "output_snakemake/logs/multiqc.log"
+    container:
+        "docker://quay.io/biocontainers/multiqc:1.25.1--pyhdfd78af_0"
+    shell:
+        "multiqc {input} -o output_snakemake/multiqc -n multiqc_report.html --force --title {params.title} --comment \"{params.comment}\" 2> {log}"
