@@ -1,0 +1,15 @@
+# dane sekwencjonowania - nie wysylam do repozytorium
+input/*.fastq.gz
+input/*.fastq
+*.sra
+# katalogi robocze i pamiec podreczna Snakemake i Nextflow
+.snakemake/
+work/
+.nextflow/
+.nextflow.log*
+# wyniki analiz (duze pliki BAM, indeksy)
+output_snakemake/
+output_nextflow/
+.cache/
+.java/
+logs/
